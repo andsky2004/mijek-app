@@ -407,7 +407,7 @@ fun TabCekTarif(
                         Text(loadingMsg!!, color = Color(0xFF00880D), fontSize = 13.sp)
                     }
 
-                    HorizontalDivider()
+                    Divider()
                     Text("Atau input jarak manual (km):", fontSize = 12.sp, color = Color.Gray)
                     OutlinedTextField(
                         value = jarakManual,
