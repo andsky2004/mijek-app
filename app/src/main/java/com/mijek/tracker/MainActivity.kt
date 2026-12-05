@@ -5,6 +5,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,6 +35,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -46,15 +50,22 @@ import java.net.URLEncoder
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.*
-import kotlin.math.roundToLong
+import kotlin.math.*
 
 data class Transaksi(
     val id: String,
-    val tipe: String, // "MASUK" atau "KELUAR"
+    val tipe: String,
     val judul: String,
     val nominal: Long,
     val jarakKm: Double,
     val waktu: String
+)
+
+data class RouteResult(
+    val distanceKm: Double,
+    val durationMin: Int,
+    val geoJsonCoords: String,
+    val isFallback: Boolean
 )
 
 class ThousandSeparatorTransformation : VisualTransformation {
@@ -70,24 +81,17 @@ class ThousandSeparatorTransformation : VisualTransformation {
     }
 }
 
-fun formatRupiahNumber(value: Long): String {
-    return NumberFormat.getNumberInstance(Locale("in", "ID")).format(value)
-}
-
-fun formatRp(value: Long): String {
-    return "Rp${formatRupiahNumber(value)}"
-}
+fun formatRupiahNumber(value: Long): String = NumberFormat.getNumberInstance(Locale("in", "ID")).format(value)
+fun formatRp(value: Long): String = "Rp${formatRupiahNumber(value)}"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            val greenPrimary = Color(0xFF00880D)
-            val greenDark = Color(0xFF005C08)
             MaterialTheme(
                 colorScheme = lightColorScheme(
-                    primary = greenPrimary,
-                    secondary = greenDark,
+                    primary = Color(0xFF00880D),
+                    secondary = Color(0xFF005C08),
                     background = Color(0xFFF4F6F5),
                     surface = Color.White
                 )
@@ -103,7 +107,6 @@ class MainActivity : ComponentActivity() {
 fun MijekApp() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("mijek_prefs", Context.MODE_PRIVATE) }
-    val scope = rememberCoroutineScope()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var ratePerKm by remember { mutableStateOf(prefs.getString("rate_per_km", "3500") ?: "3500") }
@@ -138,7 +141,7 @@ fun MijekApp() {
                 title = {
                     Column {
                         Text("MIJEK", fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, color = Color.White)
-                        Text("Midin Ojek • Tanpa Potongan Pajak", fontSize = 11.sp, color = Color(0xFFD8F3DC))
+                        Text("Midin Ojek • Peta Rute & Tarif Otomatis", fontSize = 11.sp, color = Color(0xFFD8F3DC))
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF00880D))
@@ -149,8 +152,8 @@ fun MijekApp() {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.Navigation, contentDescription = null) },
-                    label = { Text("Cek Tarif") }
+                    icon = { Icon(Icons.Default.Map, contentDescription = null) },
+                    label = { Text("Peta & Tarif") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
@@ -245,11 +248,35 @@ fun TabCekTarif(
     var tujuanLat by remember { mutableStateOf<Double?>(null) }
     var tujuanLon by remember { mutableStateOf<Double?>(null) }
 
+    var tapMode by remember { mutableStateOf("TUJUAN") } // "JEMPUT" atau "TUJUAN"
     var jarakManual by remember { mutableStateOf("") }
     var hasilJarakKm by remember { mutableStateOf<Double?>(null) }
+    var estimasiMenit by remember { mutableStateOf<Int?>(null) }
+    var isEstimasiKasaran by remember { mutableStateOf(false) }
     var hargaNego by remember { mutableStateOf("") }
     var isPP by remember { mutableStateOf(false) }
     var loadingMsg by remember { mutableStateOf<String?>(null) }
+
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    val tarifPerKm = ratePerKmStr.filter { it.isDigit() }.toLongOrNull() ?: 3500L
+
+    fun prosesHitungRute(lat1: Double, lon1: Double, lat2: Double, lon2: Double) {
+        scope.launch {
+            loadingMsg = "Menarik garis rute jalan..."
+            val res = hitungRuteLengkap(lat1, lon1, lat2, lon2)
+            loadingMsg = null
+            hasilJarakKm = res.distanceKm
+            estimasiMenit = res.durationMin
+            isEstimasiKasaran = res.isFallback
+            jarakManual = String.format(Locale.US, "%.1f", res.distanceKm)
+            val calc = (((res.distanceKm * (if (isPP) 2.0 else 1.0)) * tarifPerKm) / 1000.0).roundToLong() * 1000L
+            hargaNego = calc.toString()
+
+            val js = "updateRoute($lat1, $lon1, $lat2, $lon2, ${res.geoJsonCoords});"
+            webViewRef?.evaluateJavascript(js, null)
+        }
+    }
 
     @SuppressLint("MissingPermission")
     fun ambilGpsSekarang() {
@@ -259,8 +286,12 @@ fun TabCekTarif(
                 if (loc != null) {
                     jemputLat = loc.latitude
                     jemputLon = loc.longitude
-                    jemputText = "Posisi GPS (${String.format("%.4f", loc.latitude)}, ${String.format("%.4f", loc.longitude)})"
+                    jemputText = "Posisi GPS (${String.format(Locale.US, "%.4f", loc.latitude)}, ${String.format(Locale.US, "%.4f", loc.longitude)})"
                     loadingMsg = null
+                    webViewRef?.evaluateJavascript("setStart(${loc.latitude}, ${loc.longitude});", null)
+                    if (tujuanLat != null && tujuanLon != null) {
+                        prosesHitungRute(loc.latitude, loc.longitude, tujuanLat!!, tujuanLon!!)
+                    }
                 } else {
                     loadingMsg = null
                     Toast.makeText(context, "GPS belum dapat sinyal, pastikan Lokasi aktif", Toast.LENGTH_SHORT).show()
@@ -284,157 +315,72 @@ fun TabCekTarif(
         }
     }
 
-    val tarifPerKm = ratePerKmStr.filter { it.isDigit() }.toLongOrNull() ?: 3500L
     val jarakEfektif = (hasilJarakKm ?: 0.0) * (if (isPP) 2.0 else 1.0)
     val estimasiHarga = ((jarakEfektif * tarifPerKm) / 1000.0).roundToLong() * 1000L
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier.fillMaxSize().padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(14.dp)) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("1. Atur Tarif per KM", fontWeight = FontWeight.Bold, color = Color(0xFF00880D))
-                    OutlinedTextField(
-                        value = ratePerKmStr,
-                        onValueChange = { onRateChange(it.filter { c -> c.isDigit() }) },
-                        label = { Text("Tarif per KM (Rp)") },
-                        visualTransformation = ThousandSeparatorTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("2500" to "Kota 2.5rb", "3500" to "Lintas 3.5rb", "4000" to "Carter 4rb").forEach { (valStr, label) ->
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Peta Rute Langsung", fontWeight = FontWeight.Bold, color = Color(0xFF00880D))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             FilterChip(
-                                selected = ratePerKmStr == valStr,
-                                onClick = { onRateChange(valStr) },
-                                label = { Text(label, fontSize = 12.sp) }
+                                selected = tapMode == "JEMPUT",
+                                onClick = { tapMode = "JEMPUT" },
+                                label = { Text("Tap: Jemput", fontSize = 11.sp) }
+                            )
+                            FilterChip(
+                                selected = tapMode == "TUJUAN",
+                                onClick = { tapMode = "TUJUAN" },
+                                label = { Text("Tap: Tujuan", fontSize = 11.sp) }
                             )
                         }
                     }
-                }
-            }
-        }
 
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(14.dp)) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("2. Posisi Jemput & Tujuan", fontWeight = FontWeight.Bold, color = Color(0xFF00880D))
-
-                    OutlinedTextField(
-                        value = jemputText,
-                        onValueChange = {
-                            jemputText = it
-                            jemputLat = null
-                            jemputLon = null
-                        },
-                        label = { Text("Titik Jemput (atau klik GPS)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-                    Button(
-                        onClick = {
-                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                            if (granted) ambilGpsSekarang()
-                            else permLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B4332)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Pakai Posisi Saya Sekarang (GPS)")
-                    }
-
-                    OutlinedTextField(
-                        value = tujuanText,
-                        onValueChange = {
-                            tujuanText = it
-                            tujuanLat = null
-                            tujuanLon = null
-                        },
-                        label = { Text("Tujuan (Contoh: Kasongan / Bandarmasih)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-
-                    Button(
-                        onClick = {
-                            if (jemputText.isBlank() || tujuanText.isBlank()) {
-                                Toast.makeText(context, "Isi titik jemput & tujuan dulu", Toast.LENGTH_SHORT).show()
-                                return@Button
-                            }
-                            scope.launch {
-                                loadingMsg = "Menghitung rute jalan..."
-                                val startCoord = if (jemputLat != null && jemputLon != null) {
-                                    Pair(jemputLat!!, jemputLon!!)
-                                } else {
-                                    geocodeAlamat(jemputText)
+                    Box(modifier = Modifier.fillMaxWidth().height(230.dp)) {
+                        AndroidView(
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    webViewClient = WebViewClient()
+                                    addJavascriptInterface(object {
+                                        @JavascriptInterface
+                                        fun onMapTap(lat: Double, lon: Double) {
+                                            scope.launch(Dispatchers.Main) {
+                                                if (tapMode == "JEMPUT") {
+                                                    jemputLat = lat
+                                                    jemputLon = lon
+                                                    jemputText = "Pin Peta (${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lon)})"
+                                                    evaluateJavascript("setStart($lat, $lon);", null)
+                                                } else {
+                                                    tujuanLat = lat
+                                                    tujuanLon = lon
+                                                    tujuanText = "Pin Tujuan (${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lon)})"
+                                                    evaluateJavascript("setEnd($lat, $lon);", null)
+                                                }
+                                                if (jemputLat != null && jemputLon != null && tujuanLat != null && tujuanLon != null) {
+                                                    prosesHitungRute(jemputLat!!, jemputLon!!, tujuanLat!!, tujuanLon!!)
+                                                }
+                                            }
+                                        }
+                                    }, "AndroidBridge")
+                                    loadDataWithBaseURL("https://unpkg.com", leafletMapHtml(), "text/html", "UTF-8", null)
+                                    webViewRef = this
                                 }
-                                val endCoord = geocodeAlamat(tujuanText)
-                                if (startCoord == null || endCoord == null) {
-                                    loadingMsg = null
-                                    Toast.makeText(context, "Lokasi tidak ketemu, coba tambah nama kota/kabupaten", Toast.LENGTH_LONG).show()
-                                    return@launch
-                                }
-                                jemputLat = startCoord.first
-                                jemputLon = startCoord.second
-                                tujuanLat = endCoord.first
-                                tujuanLon = endCoord.second
-
-                                val km = hitungJarakOsrm(startCoord.first, startCoord.second, endCoord.first, endCoord.second)
-                                loadingMsg = null
-                                if (km != null) {
-                                    hasilJarakKm = km
-                                    jarakManual = String.format(Locale.US, "%.1f", km)
-                                    val calc = (((km * (if (isPP) 2.0 else 1.0)) * tarifPerKm) / 1000.0).roundToLong() * 1000L
-                                    hargaNego = calc.toString()
-                                } else {
-                                    Toast.makeText(context, "Gagal tarik rute jalan, cek internet", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Search, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Hitung Jarak & Harga Otomatis")
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
                     }
-
-                    if (loadingMsg != null) {
-                        Text(loadingMsg!!, color = Color(0xFF00880D), fontSize = 13.sp)
-                    }
-
-                    Divider()
-                    Text("Atau input jarak manual (km):", fontSize = 12.sp, color = Color.Gray)
-                    OutlinedTextField(
-                        value = jarakManual,
-                        onValueChange = {
-                            jarakManual = it
-                            val d = it.replace(",", ".").toDoubleOrNull()
-                            hasilJarakKm = d
-                            if (d != null) {
-                                val calc = (((d * (if (isPP) 2.0 else 1.0)) * tarifPerKm) / 1000.0).roundToLong() * 1000L
-                                hargaNego = calc.toString()
-                            }
-                        },
-                        label = { Text("Jarak (KM)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = isPP, onCheckedChange = {
-                            isPP = it
-                            val d = hasilJarakKm ?: 0.0
-                            val calc = (((d * (if (it) 2.0 else 1.0)) * tarifPerKm) / 1000.0).roundToLong() * 1000L
-                            hargaNego = calc.toString()
-                        })
-                        Text("Hitung Pulang-Pergi (PP 2x Jarak)")
-                    }
+                    Text("Tip: Ketuk peta di atas untuk langsung menentukan titik jemput atau tujuan.", fontSize = 11.sp, color = Color.Gray)
                 }
             }
         }
@@ -446,11 +392,15 @@ fun TabCekTarif(
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Hasil Estimasi Tarif Mijek", fontWeight = FontWeight.Bold, color = Color(0xFF1B4332))
+                        Text("Hasil Rute & Estimasi Tarif", fontWeight = FontWeight.Bold, color = Color(0xFF1B4332))
                         Text(
-                            "Jarak Rute: ${String.format(Locale.US, "%.1f", jarakEfektif)} km ${if (isPP) "(PP)" else "(Sekali Jalan)"}",
-                            fontSize = 15.sp
+                            "Jarak: ${String.format(Locale.US, "%.1f", jarakEfektif)} km ${if (isPP) "(PP)" else "(Sekali Jalan)"} • ±${(estimasiMenit ?: 0) * (if (isPP) 2 else 1)} menit",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
                         )
+                        if (isEstimasiKasaran) {
+                            Text("*Server rute sedang sibuk, memakai estimasi jalan raya.", fontSize = 11.sp, color = Color(0xFFB45309))
+                        }
                         Text(
                             formatRp(estimasiHarga),
                             fontSize = 28.sp,
@@ -489,8 +439,198 @@ fun TabCekTarif(
                 }
             }
         }
+
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(14.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Cari Alamat & Atur Tarif", fontWeight = FontWeight.Bold, color = Color(0xFF00880D))
+
+                    OutlinedTextField(
+                        value = jemputText,
+                        onValueChange = {
+                            jemputText = it
+                            jemputLat = null
+                            jemputLon = null
+                        },
+                        label = { Text("Titik Jemput") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = {
+                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                            if (granted) ambilGpsSekarang()
+                            else permLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B4332)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Pakai Posisi Saya Sekarang (GPS)")
+                    }
+
+                    OutlinedTextField(
+                        value = tujuanText,
+                        onValueChange = {
+                            tujuanText = it
+                            tujuanLat = null
+                            tujuanLon = null
+                        },
+                        label = { Text("Tujuan (Contoh: Kuala Kapuas / Palangka Raya)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+
+                    Button(
+                        onClick = {
+                            if (jemputText.isBlank() || tujuanText.isBlank()) {
+                                Toast.makeText(context, "Isi titik jemput & tujuan dulu", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
+                            scope.launch {
+                                loadingMsg = "Mencari koordinat lokasi..."
+                                val startCoord = if (jemputLat != null && jemputLon != null) {
+                                    Pair(jemputLat!!, jemputLon!!)
+                                } else {
+                                    geocodeAlamat(jemputText)
+                                }
+                                val endCoord = if (tujuanLat != null && tujuanLon != null) {
+                                    Pair(tujuanLat!!, tujuanLon!!)
+                                } else {
+                                    geocodeAlamat(tujuanText)
+                                }
+                                if (startCoord == null || endCoord == null) {
+                                    loadingMsg = null
+                                    Toast.makeText(context, "Lokasi tidak ketemu, coba tambah nama kabupaten/kota", Toast.LENGTH_LONG).show()
+                                    return@launch
+                                }
+                                jemputLat = startCoord.first
+                                jemputLon = startCoord.second
+                                tujuanLat = endCoord.first
+                                tujuanLon = endCoord.second
+                                prosesHitungRute(startCoord.first, startCoord.second, endCoord.first, endCoord.second)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Search, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Tampilkan Rute & Hitung Harga")
+                    }
+
+                    if (loadingMsg != null) {
+                        Text(loadingMsg!!, color = Color(0xFF00880D), fontSize = 13.sp)
+                    }
+
+                    Divider()
+
+                    OutlinedTextField(
+                        value = ratePerKmStr,
+                        onValueChange = {
+                            onRateChange(it.filter { c -> c.isDigit() })
+                            val newRate = it.filter { c -> c.isDigit() }.toLongOrNull() ?: 3500L
+                            val d = hasilJarakKm ?: 0.0
+                            if (d > 0) {
+                                val calc = (((d * (if (isPP) 2.0 else 1.0)) * newRate) / 1000.0).roundToLong() * 1000L
+                                hargaNego = calc.toString()
+                            }
+                        },
+                        label = { Text("Tarif per KM (Rp)") },
+                        visualTransformation = ThousandSeparatorTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("2500" to "Kota 2.5rb", "3500" to "Lintas 3.5rb", "4000" to "Carter 4rb").forEach { (valStr, label) ->
+                            FilterChip(
+                                selected = ratePerKmStr == valStr,
+                                onClick = {
+                                    onRateChange(valStr)
+                                    val newRate = valStr.toLong()
+                                    val d = hasilJarakKm ?: 0.0
+                                    if (d > 0) {
+                                        val calc = (((d * (if (isPP) 2.0 else 1.0)) * newRate) / 1000.0).roundToLong() * 1000L
+                                        hargaNego = calc.toString()
+                                    }
+                                },
+                                label = { Text(label, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = isPP, onCheckedChange = {
+                            isPP = it
+                            val d = hasilJarakKm ?: 0.0
+                            val calc = (((d * (if (it) 2.0 else 1.0)) * tarifPerKm) / 1000.0).roundToLong() * 1000L
+                            hargaNego = calc.toString()
+                        })
+                        Text("Hitung Pulang-Pergi (PP 2x Jarak)")
+                    }
+                }
+            }
+        }
     }
 }
+
+fun leafletMapHtml(): String = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  html, body, #map { height: 100%; margin: 0; padding: 0; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script>
+  var map = L.map('map').setView([-3.0177, 114.7663], 11);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '© OSM'
+  }).addTo(map);
+
+  var startMarker = null;
+  var endMarker = null;
+  var routeLine = null;
+
+  map.on('click', function(e) {
+    if (window.AndroidBridge) {
+      AndroidBridge.onMapTap(e.latlng.lat, e.latlng.lng);
+    }
+  });
+
+  function setStart(lat, lon) {
+    if (startMarker) map.removeLayer(startMarker);
+    startMarker = L.marker([lat, lon]).addTo(map).bindPopup("Jemput").openPopup();
+    map.setView([lat, lon], 13);
+  }
+
+  function setEnd(lat, lon) {
+    if (endMarker) map.removeLayer(endMarker);
+    endMarker = L.marker([lat, lon]).addTo(map).bindPopup("Tujuan").openPopup();
+  }
+
+  function updateRoute(lat1, lon1, lat2, lon2, coords) {
+    if (startMarker) map.removeLayer(startMarker);
+    if (endMarker) map.removeLayer(endMarker);
+    if (routeLine) map.removeLayer(routeLine);
+
+    startMarker = L.marker([lat1, lon1]).addTo(map).bindPopup("Jemput");
+    endMarker = L.marker([lat2, lon2]).addTo(map).bindPopup("Tujuan");
+
+    var latlngs = coords.map(function(c) { return [c[1], c[0]]; });
+    routeLine = L.polyline(latlngs, {color: '#00880D', weight: 5}).addTo(map);
+    map.fitBounds(routeLine.getBounds(), {padding: [25, 25]});
+  }
+</script>
+</body>
+</html>
+""".trimIndent()
 
 @Composable
 fun TabKeuangan(
@@ -539,29 +679,19 @@ fun TabKeuangan(
 
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { showDialogMasuk = true },
-                    modifier = Modifier.weight(1f)
-                ) {
+                Button(onClick = { showDialogMasuk = true }, modifier = Modifier.weight(1f)) {
                     Text("+ Order Manual")
                 }
-                OutlinedButton(
-                    onClick = { showDialogKeluar = true },
-                    modifier = Modifier.weight(1f)
-                ) {
+                OutlinedButton(onClick = { showDialogKeluar = true }, modifier = Modifier.weight(1f)) {
                     Text("- Bensin / Makan")
                 }
             }
         }
 
-        item {
-            Text("Riwayat Transaksi", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-        }
+        item { Text("Riwayat Transaksi", fontWeight = FontWeight.Bold, fontSize = 16.sp) }
 
         if (transaksiList.isEmpty()) {
-            item {
-                Text("Belum ada catatan order atau pengeluaran.", color = Color.Gray, fontSize = 14.sp)
-            }
+            item { Text("Belum ada catatan order atau pengeluaran.", color = Color.Gray, fontSize = 14.sp) }
         } else {
             items(transaksiList, key = { it.id }) { item ->
                 Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(12.dp)) {
@@ -611,12 +741,7 @@ fun TabKeuangan(
                         }
                     }
                     if (kategori == "Lain-lain") {
-                        OutlinedTextField(
-                            value = ketLain,
-                            onValueChange = { ketLain = it },
-                            label = { Text("Keterangan") },
-                            singleLine = true
-                        )
+                        OutlinedTextField(value = ketLain, onValueChange = { ketLain = it }, label = { Text("Keterangan") }, singleLine = true)
                     }
                     OutlinedTextField(
                         value = nominalStr,
@@ -638,9 +763,7 @@ fun TabKeuangan(
                     }
                 }) { Text("Simpan") }
             },
-            dismissButton = {
-                TextButton(onClick = { showDialogKeluar = false }) { Text("Batal") }
-            }
+            dismissButton = { TextButton(onClick = { showDialogKeluar = false }) { Text("Batal") } }
         )
     }
 
@@ -653,12 +776,7 @@ fun TabKeuangan(
             title = { Text("Tambah Pemasukan Manual") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = ket,
-                        onValueChange = { ket = it },
-                        label = { Text("Tujuan / Keterangan") },
-                        singleLine = true
-                    )
+                    OutlinedTextField(value = ket, onValueChange = { ket = it }, label = { Text("Tujuan / Keterangan") }, singleLine = true)
                     OutlinedTextField(
                         value = nominalStr,
                         onValueChange = { nominalStr = it.filter { c -> c.isDigit() } },
@@ -686,9 +804,7 @@ fun TabKeuangan(
                     }
                 }) { Text("Simpan") }
             },
-            dismissButton = {
-                TextButton(onClick = { showDialogMasuk = false }) { Text("Batal") }
-            }
+            dismissButton = { TextButton(onClick = { showDialogMasuk = false }) { Text("Batal") } }
         )
     }
 }
@@ -784,7 +900,7 @@ suspend fun geocodeAlamat(query: String): Pair<Double, Double>? = withContext(Di
         val encoded = URLEncoder.encode("$query, Indonesia", "UTF-8")
         val url = URL("https://nominatim.openstreetmap.org/search?q=$encoded&format=json&limit=1")
         val conn = url.openConnection() as HttpURLConnection
-        conn.setRequestProperty("User-Agent", "MijekTrackerApp/1.0")
+        conn.setRequestProperty("User-Agent", "MijekTrackerApp/1.0 (contact: mijek@local.id)")
         conn.connectTimeout = 10000
         conn.readTimeout = 10000
         val text = conn.inputStream.bufferedReader().readText()
@@ -798,20 +914,46 @@ suspend fun geocodeAlamat(query: String): Pair<Double, Double>? = withContext(Di
     }
 }
 
-suspend fun hitungJarakOsrm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double? = withContext(Dispatchers.IO) {
-    try {
-        val url = URL("https://router.project-osrm.org/route/v1/driving/$lon1,$lat1;$lon2,$lat2?overview=false")
-        val conn = url.openConnection() as HttpURLConnection
-        conn.connectTimeout = 10000
-        conn.readTimeout = 10000
-        val text = conn.inputStream.bufferedReader().readText()
-        val root = JSONObject(text)
-        val routes = root.getJSONArray("routes")
-        if (routes.length() > 0) {
-            val meters = routes.getJSONObject(0).getDouble("distance")
-            meters / 1000.0
-        } else null
-    } catch (_: Exception) {
-        null
+suspend fun hitungRuteLengkap(lat1: Double, lon1: Double, lat2: Double, lon2: Double): RouteResult = withContext(Dispatchers.IO) {
+    val servers = listOf(
+        "https://router.project-osrm.org/route/v1/driving/$lon1,$lat1;$lon2,$lat2?overview=full&geometries=geojson",
+        "https://routing.openstreetmap.de/routed-car/route/v1/driving/$lon1,$lat1;$lon2,$lat2?overview=full&geometries=geojson"
+    )
+    for (endpoint in servers) {
+        try {
+            val url = URL(endpoint)
+            val conn = url.openConnection() as HttpURLConnection
+            conn.setRequestProperty("User-Agent", "MijekTrackerApp/1.0 (contact: mijek@local.id)")
+            conn.connectTimeout = 10000
+            conn.readTimeout = 10000
+            if (conn.responseCode == 200) {
+                val text = conn.inputStream.bufferedReader().readText()
+                val root = JSONObject(text)
+                val routes = root.getJSONArray("routes")
+                if (routes.length() > 0) {
+                    val r0 = routes.getJSONObject(0)
+                    val meters = r0.getDouble("distance")
+                    val seconds = r0.getDouble("duration")
+                    val coords = r0.getJSONObject("geometry").getJSONArray("coordinates").toString()
+                    return@withContext RouteResult(
+                        distanceKm = meters / 1000.0,
+                        durationMin = (seconds / 60.0).roundToInt(),
+                        geoJsonCoords = coords,
+                        isFallback = false
+                    )
+                }
+            }
+        } catch (_: Exception) {}
     }
+
+    // Fallback: Jarak garis lurus dikali faktor kelok jalan Kalimantan (1.32x)
+    val r = 6371.0
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val a = sin(dLat / 2).pow(2.0) + cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2).pow(2.0)
+    val straightKm = 2 * r * asin(sqrt(a))
+    val estRoadKm = straightKm * 1.32
+    val estMin = ((estRoadKm / 45.0) * 60.0).roundToInt()
+    val fallbackCoords = "[[$lon1,$lat1],[$lon2,$lat2]]"
+    RouteResult(estRoadKm, estMin, fallbackCoords, true)
 }
