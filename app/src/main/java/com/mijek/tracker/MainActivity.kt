@@ -4,10 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
-import android.webkit.JavascriptInterface
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -44,6 +42,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import org.osmdroid.config.Configuration
+import org.osmdroid.events.MapEventsReceiver
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.BoundingBox
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.MapEventsOverlay
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polyline
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -64,7 +71,7 @@ data class Transaksi(
 data class RouteResult(
     val distanceKm: Double,
     val durationMin: Int,
-    val geoJsonCoords: String,
+    val points: List<GeoPoint>,
     val isFallback: Boolean
 )
 
@@ -87,6 +94,8 @@ fun formatRp(value: Long): String = "Rp${formatRupiahNumber(value)}"
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Configuration.getInstance().load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
+        Configuration.getInstance().userAgentValue = "MijekTrackerApp/1.0"
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -248,7 +257,7 @@ fun TabCekTarif(
     var tujuanLat by remember { mutableStateOf<Double?>(null) }
     var tujuanLon by remember { mutableStateOf<Double?>(null) }
 
-    var tapMode by remember { mutableStateOf("TUJUAN") } // "JEMPUT" atau "TUJUAN"
+    var tapMode by remember { mutableStateOf("TUJUAN") }
     var jarakManual by remember { mutableStateOf("") }
     var hasilJarakKm by remember { mutableStateOf<Double?>(null) }
     var estimasiMenit by remember { mutableStateOf<Int?>(null) }
@@ -256,10 +265,65 @@ fun TabCekTarif(
     var hargaNego by remember { mutableStateOf("") }
     var isPP by remember { mutableStateOf(false) }
     var loadingMsg by remember { mutableStateOf<String?>(null) }
+    var routePoints by remember { mutableStateOf<List<GeoPoint>>(emptyList()) }
 
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
 
     val tarifPerKm = ratePerKmStr.filter { it.isDigit() }.toLongOrNull() ?: 3500L
+
+    fun renderMapOverlays(
+        map: MapView,
+        sLat: Double?,
+        sLon: Double?,
+        eLat: Double?,
+        eLon: Double?,
+        pts: List<GeoPoint>
+    ) {
+        map.overlays.removeAll { it is Marker || it is Polyline }
+
+        if (pts.size >= 2) {
+            val line = Polyline().apply {
+                setPoints(pts)
+                outlinePaint.color = AndroidColor.parseColor("#00880D")
+                outlinePaint.strokeWidth = 10f
+            }
+            map.overlays.add(line)
+        }
+
+        if (sLat != null && sLon != null) {
+            val mStart = Marker(map).apply {
+                position = GeoPoint(sLat, sLon)
+                title = "Titik Jemput"
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+            }
+            map.overlays.add(mStart)
+        }
+
+        if (eLat != null && eLon != null) {
+            val mEnd = Marker(map).apply {
+                position = GeoPoint(eLat, eLon)
+                title = "Tujuan"
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+            }
+            map.overlays.add(mEnd)
+        }
+
+        if (pts.size >= 2) {
+            val box = BoundingBox.fromGeoPoints(pts)
+            map.post {
+                try {
+                    map.zoomToBoundingBox(box, true, 70)
+                } catch (_: Exception) {}
+            }
+        } else if (sLat != null && sLon != null) {
+            map.controller.animateTo(GeoPoint(sLat, sLon))
+            map.controller.setZoom(14.0)
+        } else if (eLat != null && eLon != null) {
+            map.controller.animateTo(GeoPoint(eLat, eLon))
+            map.controller.setZoom(14.0)
+        }
+        map.invalidate()
+    }
 
     fun prosesHitungRute(lat1: Double, lon1: Double, lat2: Double, lon2: Double) {
         scope.launch {
@@ -269,12 +333,12 @@ fun TabCekTarif(
             hasilJarakKm = res.distanceKm
             estimasiMenit = res.durationMin
             isEstimasiKasaran = res.isFallback
+            routePoints = res.points
             jarakManual = String.format(Locale.US, "%.1f", res.distanceKm)
             val calc = (((res.distanceKm * (if (isPP) 2.0 else 1.0)) * tarifPerKm) / 1000.0).roundToLong() * 1000L
             hargaNego = calc.toString()
 
-            val js = "updateRoute($lat1, $lon1, $lat2, $lon2, ${res.geoJsonCoords});"
-            webViewRef?.evaluateJavascript(js, null)
+            mapViewRef?.let { renderMapOverlays(it, lat1, lon1, lat2, lon2, res.points) }
         }
     }
 
@@ -288,9 +352,11 @@ fun TabCekTarif(
                     jemputLon = loc.longitude
                     jemputText = "Posisi GPS (${String.format(Locale.US, "%.4f", loc.latitude)}, ${String.format(Locale.US, "%.4f", loc.longitude)})"
                     loadingMsg = null
-                    webViewRef?.evaluateJavascript("setStart(${loc.latitude}, ${loc.longitude});", null)
                     if (tujuanLat != null && tujuanLon != null) {
                         prosesHitungRute(loc.latitude, loc.longitude, tujuanLat!!, tujuanLon!!)
+                    } else {
+                        routePoints = emptyList()
+                        mapViewRef?.let { renderMapOverlays(it, loc.latitude, loc.longitude, tujuanLat, tujuanLon, emptyList()) }
                     }
                 } else {
                     loadingMsg = null
@@ -345,42 +411,46 @@ fun TabCekTarif(
                         }
                     }
 
-                    Box(modifier = Modifier.fillMaxWidth().height(230.dp)) {
+                    Box(modifier = Modifier.fillMaxWidth().height(240.dp)) {
                         AndroidView(
                             factory = { ctx ->
-                                WebView(ctx).apply {
-                                    settings.javaScriptEnabled = true
-                                    settings.domStorageEnabled = true
-                                    webViewClient = WebViewClient()
-                                    addJavascriptInterface(object {
-                                        @JavascriptInterface
-                                        fun onMapTap(lat: Double, lon: Double) {
-                                            scope.launch(Dispatchers.Main) {
+                                MapView(ctx).apply {
+                                    setTileSource(TileSourceFactory.MAPNIK)
+                                    setMultiTouchControls(true)
+                                    controller.setZoom(11.0)
+                                    controller.setCenter(GeoPoint(-3.0177, 114.7663))
+
+                                    val eventsOverlay = MapEventsOverlay(object : MapEventsReceiver {
+                                        override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
+                                            if (p != null) {
                                                 if (tapMode == "JEMPUT") {
-                                                    jemputLat = lat
-                                                    jemputLon = lon
-                                                    jemputText = "Pin Peta (${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lon)})"
-                                                    evaluateJavascript("setStart($lat, $lon);", null)
+                                                    jemputLat = p.latitude
+                                                    jemputLon = p.longitude
+                                                    jemputText = "Pin Jemput (${String.format(Locale.US, "%.4f", p.latitude)}, ${String.format(Locale.US, "%.4f", p.longitude)})"
                                                 } else {
-                                                    tujuanLat = lat
-                                                    tujuanLon = lon
-                                                    tujuanText = "Pin Tujuan (${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lon)})"
-                                                    evaluateJavascript("setEnd($lat, $lon);", null)
+                                                    tujuanLat = p.latitude
+                                                    tujuanLon = p.longitude
+                                                    tujuanText = "Pin Tujuan (${String.format(Locale.US, "%.4f", p.latitude)}, ${String.format(Locale.US, "%.4f", p.longitude)})"
                                                 }
                                                 if (jemputLat != null && jemputLon != null && tujuanLat != null && tujuanLon != null) {
                                                     prosesHitungRute(jemputLat!!, jemputLon!!, tujuanLat!!, tujuanLon!!)
+                                                } else {
+                                                    renderMapOverlays(this@apply, jemputLat, jemputLon, tujuanLat, tujuanLon, emptyList())
                                                 }
                                             }
+                                            return true
                                         }
-                                    }, "AndroidBridge")
-                                    loadDataWithBaseURL("https://unpkg.com", leafletMapHtml(), "text/html", "UTF-8", null)
-                                    webViewRef = this
+
+                                        override fun longPressHelper(p: GeoPoint?): Boolean = false
+                                    })
+                                    overlays.add(0, eventsOverlay)
+                                    mapViewRef = this
                                 }
                             },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
-                    Text("Tip: Ketuk peta di atas untuk langsung menentukan titik jemput atau tujuan.", fontSize = 11.sp, color = Color.Gray)
+                    Text("Tip: Geser/zoom peta dan ketuk langsung untuk pilih titik jemput atau tujuan.", fontSize = 11.sp, color = Color.Gray)
                 }
             }
         }
@@ -394,7 +464,7 @@ fun TabCekTarif(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Hasil Rute & Estimasi Tarif", fontWeight = FontWeight.Bold, color = Color(0xFF1B4332))
                         Text(
-                            "Jarak: ${String.format(Locale.US, "%.1f", jarakEfektif)} km ${if (isPP) "(PP)" else "(Sekali Jalan)"} • ±${(estimasiMenit ?: 0) * (if (isPP) 2 else 1)} menit",
+                            "Jarak: ${String.format(Locale.US, "%.1f", jarakEfektif)} km ${if (isPP) "(PP)" else "(Sekali Jalan)"}${if ((estimasiMenit ?: 0) > 0) " • ±${(estimasiMenit ?: 0) * (if (isPP) 2 else 1)} menit" else ""}",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -525,6 +595,26 @@ fun TabCekTarif(
 
                     Divider()
 
+                    Text("Atau input jarak manual (KM):", fontSize = 12.sp, color = Color.Gray)
+                    OutlinedTextField(
+                        value = jarakManual,
+                        onValueChange = {
+                            jarakManual = it
+                            val d = it.replace(",", ".").toDoubleOrNull()
+                            hasilJarakKm = d
+                            estimasiMenit = null
+                            isEstimasiKasaran = false
+                            if (d != null && d > 0) {
+                                val calc = (((d * (if (isPP) 2.0 else 1.0)) * tarifPerKm) / 1000.0).roundToLong() * 1000L
+                                hargaNego = calc.toString()
+                            }
+                        },
+                        label = { Text("Jarak Manual (KM)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+
                     OutlinedTextField(
                         value = ratePerKmStr,
                         onValueChange = {
@@ -574,63 +664,6 @@ fun TabCekTarif(
         }
     }
 }
-
-fun leafletMapHtml(): String = """
-<!DOCTYPE html>
-<html>
-<head>
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>
-  html, body, #map { height: 100%; margin: 0; padding: 0; }
-</style>
-</head>
-<body>
-<div id="map"></div>
-<script>
-  var map = L.map('map').setView([-3.0177, 114.7663], 11);
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© OSM'
-  }).addTo(map);
-
-  var startMarker = null;
-  var endMarker = null;
-  var routeLine = null;
-
-  map.on('click', function(e) {
-    if (window.AndroidBridge) {
-      AndroidBridge.onMapTap(e.latlng.lat, e.latlng.lng);
-    }
-  });
-
-  function setStart(lat, lon) {
-    if (startMarker) map.removeLayer(startMarker);
-    startMarker = L.marker([lat, lon]).addTo(map).bindPopup("Jemput").openPopup();
-    map.setView([lat, lon], 13);
-  }
-
-  function setEnd(lat, lon) {
-    if (endMarker) map.removeLayer(endMarker);
-    endMarker = L.marker([lat, lon]).addTo(map).bindPopup("Tujuan").openPopup();
-  }
-
-  function updateRoute(lat1, lon1, lat2, lon2, coords) {
-    if (startMarker) map.removeLayer(startMarker);
-    if (endMarker) map.removeLayer(endMarker);
-    if (routeLine) map.removeLayer(routeLine);
-
-    startMarker = L.marker([lat1, lon1]).addTo(map).bindPopup("Jemput");
-    endMarker = L.marker([lat2, lon2]).addTo(map).bindPopup("Tujuan");
-
-    var latlngs = coords.map(function(c) { return [c[1], c[0]]; });
-    routeLine = L.polyline(latlngs, {color: '#00880D', weight: 5}).addTo(map);
-    map.fitBounds(routeLine.getBounds(), {padding: [25, 25]});
-  }
-</script>
-</body>
-</html>
-""".trimIndent()
 
 @Composable
 fun TabKeuangan(
@@ -934,11 +967,16 @@ suspend fun hitungRuteLengkap(lat1: Double, lon1: Double, lat2: Double, lon2: Do
                     val r0 = routes.getJSONObject(0)
                     val meters = r0.getDouble("distance")
                     val seconds = r0.getDouble("duration")
-                    val coords = r0.getJSONObject("geometry").getJSONArray("coordinates").toString()
+                    val coordsArr = r0.getJSONObject("geometry").getJSONArray("coordinates")
+                    val pts = mutableListOf<GeoPoint>()
+                    for (i in 0 until coordsArr.length()) {
+                        val pair = coordsArr.getJSONArray(i)
+                        pts.add(GeoPoint(pair.getDouble(1), pair.getDouble(0)))
+                    }
                     return@withContext RouteResult(
                         distanceKm = meters / 1000.0,
                         durationMin = (seconds / 60.0).roundToInt(),
-                        geoJsonCoords = coords,
+                        points = pts,
                         isFallback = false
                     )
                 }
@@ -946,7 +984,6 @@ suspend fun hitungRuteLengkap(lat1: Double, lon1: Double, lat2: Double, lon2: Do
         } catch (_: Exception) {}
     }
 
-    // Fallback: Jarak garis lurus dikali faktor kelok jalan Kalimantan (1.32x)
     val r = 6371.0
     val dLat = Math.toRadians(lat2 - lat1)
     val dLon = Math.toRadians(lon2 - lon1)
@@ -954,6 +991,5 @@ suspend fun hitungRuteLengkap(lat1: Double, lon1: Double, lat2: Double, lon2: Do
     val straightKm = 2 * r * asin(sqrt(a))
     val estRoadKm = straightKm * 1.32
     val estMin = ((estRoadKm / 45.0) * 60.0).roundToInt()
-    val fallbackCoords = "[[$lon1,$lat1],[$lon2,$lat2]]"
-    RouteResult(estRoadKm, estMin, fallbackCoords, true)
+    RouteResult(estRoadKm, estMin, listOf(GeoPoint(lat1, lon1), GeoPoint(lat2, lon2)), true)
 }
